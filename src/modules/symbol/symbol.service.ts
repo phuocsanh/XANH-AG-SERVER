@@ -157,7 +157,7 @@ export class SymbolService {
       queryBuilder,
       searchDto,
       'symbol',
-      ['name'] // Global search
+      ['name', 'code'] // Global search: tìm theo tên hoặc mã ký hiệu
     );
 
     // 2. Simple Filters
