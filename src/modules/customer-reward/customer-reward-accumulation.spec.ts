@@ -108,6 +108,8 @@ function setup() {
         options: { where: { id?: number; invoice_id?: number } },
       ) => {
         if (entity === Payment) return payment;
+        if (entity === Product)
+          return products.find((product) => product.id === options.where.id) || null;
         if (entity === SalesInvoice)
           return (
             invoices.find((invoice) => invoice.id === options.where.id) || null

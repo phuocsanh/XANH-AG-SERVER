@@ -7,6 +7,10 @@ import { SearchRewardDto } from './dto/search-reward.dto';
 import { CreateManualRewardDto } from './dto/create-manual-reward.dto';
 import { ResetCustomerRewardDto } from './dto/reset-customer-reward.dto';
 import { SearchRewardResetHistoryDto } from './dto/search-reward-reset-history.dto';
+import {
+  ApplyProductExclusionSyncDto,
+  SyncProductExclusionDto,
+} from './dto/sync-product-exclusion.dto';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { User } from '../../entities/users.entity';
 
@@ -58,6 +62,23 @@ export class CustomerRewardController {
     @CurrentUser() user: User,
   ) {
     return this.customerRewardService.restoreCustomerAccumulation(+id, user.id);
+  }
+
+  /** Xem trước ảnh hưởng của việc đổi cờ loại tích lũy trên các hóa đơn cũ. */
+  @Post('sync-product-exclusion/preview')
+  @RequirePermissions('sales:manage')
+  previewProductExclusionSync(@Body() dto: SyncProductExclusionDto) {
+    return this.customerRewardService.previewProductExclusionSync(dto);
+  }
+
+  /** Áp dụng đồng bộ hồi tố và ghi nhật ký audit trong cùng transaction. */
+  @Post('sync-product-exclusion/apply')
+  @RequirePermissions('sales:manage')
+  applyProductExclusionSync(
+    @Body() dto: ApplyProductExclusionSyncDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.customerRewardService.applyProductExclusionSync(dto, user.id);
   }
 
   @Post('history')

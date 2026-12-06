@@ -1,4 +1,10 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { createHash } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Brackets, EntityManager, QueryRunner, In } from 'typeorm';
 import { CustomerRewardInvoiceTracking } from '../../entities/customer-reward-invoice-tracking.entity';
@@ -25,9 +31,14 @@ import { CreateManualRewardDto } from './dto/create-manual-reward.dto';
 import { ResetCustomerRewardDto } from './dto/reset-customer-reward.dto';
 import { SearchRewardResetHistoryDto } from './dto/search-reward-reset-history.dto';
 import {
+  ApplyProductExclusionSyncDto,
+  SyncProductExclusionDto,
+} from './dto/sync-product-exclusion.dto';
+import {
   CustomerRewardResetHistory,
   CustomerRewardResetStatus,
 } from '../../entities/customer-reward-reset-history.entity';
+import { CustomerRewardPolicyAdjustment } from '../../entities/customer-reward-policy-adjustment.entity';
 import {
   CustomerRewardStockAllocation,
   validateCustomerRewardStockAllocations,
@@ -751,7 +762,11 @@ export class CustomerRewardService {
     const items = await manager.find(SalesInvoiceItem, { where: { invoice_id: invoice.id } });
     const productIds = [...new Set(items.map((item) => item.product_id))];
     if (!productIds.length) throw new BadRequestException('Hóa đơn chưa có sản phẩm để chốt tích lũy');
-    const products = await manager.find(Product, { where: { id: In(productIds) } });
+    const products = await manager.find(Product, {
+      where: { id: In(productIds) },
+      order: { id: 'ASC' },
+      lock: { mode: 'pessimistic_write' },
+    });
     const excludedByProduct = new Map(products.map((product) => [product.id, product.exclude_from_reward === true]));
     for (const item of items) {
       if (!excludedByProduct.has(item.product_id)) {
@@ -849,6 +864,381 @@ export class CustomerRewardService {
     tracking.pending_amount = roundRewardMoney(Number(tracking.pending_amount || 0) + delta);
     tracking.total_accumulated = roundRewardMoney(Number(tracking.total_accumulated || 0) + delta);
     await manager.save(tracking);
+  }
+
+  /** Xem trước ảnh hưởng của việc đổi snapshot tích lũy cho một sản phẩm. */
+  async previewProductExclusionSync(dto: SyncProductExclusionDto) {
+    return this.buildProductExclusionSyncPreview(
+      this.rewardTrackingRepository.manager,
+      dto,
+    );
+  }
+
+  private async buildProductExclusionSyncPreview(
+    manager: EntityManager,
+    dto: SyncProductExclusionDto,
+  ) {
+    if (dto.from_date && dto.to_date && dto.from_date > dto.to_date) {
+      throw new BadRequestException('Ngày bắt đầu phải trước hoặc bằng ngày kết thúc');
+    }
+    if (!dto.invoice_ids?.length && !dto.season_id && !dto.from_date && !dto.to_date) {
+      throw new BadRequestException('Cần chọn mùa vụ, khoảng ngày hoặc hóa đơn cụ thể');
+    }
+
+    const product = await manager.findOne(Product, {
+      where: { id: dto.product_id },
+    });
+    if (!product) throw new NotFoundException('Không tìm thấy sản phẩm');
+
+    const query = manager.createQueryBuilder(SalesInvoice, 'invoice')
+      .innerJoin(
+        SalesInvoiceItem,
+        'item',
+        'item.invoice_id = invoice.id AND item.product_id = :productId',
+        { productId: dto.product_id },
+      )
+      .where('invoice.status IN (:...statuses)', {
+        statuses: [SalesInvoiceStatus.CONFIRMED, SalesInvoiceStatus.PAID],
+      })
+      .andWhere('invoice.reward_policy_version = 1')
+      .andWhere('item.exclude_from_reward <> :targetFlag', {
+        targetFlag: dto.exclude_from_reward,
+      });
+
+    if (dto.invoice_ids?.length) {
+      query.andWhere('invoice.id IN (:...invoiceIds)', {
+        invoiceIds: [...new Set(dto.invoice_ids.map(Number))],
+      });
+    }
+    if (dto.season_id) {
+      query.andWhere('invoice.season_id = :seasonId', {
+        seasonId: dto.season_id,
+      });
+    }
+    if (dto.from_date) {
+      query.andWhere('invoice.sale_date >= :fromDate', {
+        fromDate: new Date(dto.from_date),
+      });
+    }
+    if (dto.to_date) {
+      const exclusiveEnd = new Date(dto.to_date);
+      exclusiveEnd.setUTCDate(exclusiveEnd.getUTCDate() + 1);
+      query.andWhere('invoice.sale_date < :toDate', { toDate: exclusiveEnd });
+    }
+
+    const invoices = await query.distinct(true).orderBy('invoice.id', 'ASC').take(201).getMany();
+    if (invoices.length > 200) {
+      throw new BadRequestException('Đợt xem trước vượt quá 200 hóa đơn; hãy thu hẹp bộ lọc');
+    }
+    if (!invoices.length) {
+      throw new BadRequestException('Không tìm thấy hóa đơn đủ điều kiện cần đồng bộ');
+    }
+
+    const invoiceIds = invoices.map((invoice) => invoice.id);
+
+    const invoiceTrackings = await manager.find(CustomerRewardInvoiceTracking, {
+      where: { invoice_id: In(invoiceIds) },
+    });
+    const invoiceTrackingById = new Map(
+      invoiceTrackings.map((tracking) => [tracking.invoice_id, tracking]),
+    );
+    const customerIds = [...new Set(
+      invoices.map((invoice) => Number(invoice.customer_id || 0)).filter(Boolean),
+    )].sort((a, b) => a - b);
+    const customerTrackings = customerIds.length
+      ? await manager.find(CustomerRewardTracking, {
+          where: { customer_id: In(customerIds) },
+        })
+      : [];
+    const customerTrackingById = new Map(
+      customerTrackings.map((tracking) => [tracking.customer_id, tracking]),
+    );
+    const earliestInvoiceDate = invoices.reduce(
+      (earliest, invoice) => {
+        const date = new Date(invoice.sale_date || invoice.created_at);
+        return date < earliest ? date : earliest;
+      },
+      new Date(invoices[0]!.sale_date || invoices[0]!.created_at),
+    );
+    const resetHistory = customerIds.length
+      ? await manager.createQueryBuilder(CustomerRewardResetHistory, 'reset')
+          .where('reset.customer_id IN (:...customerIds)', { customerIds })
+          .andWhere('reset.created_at > :earliestInvoiceDate', { earliestInvoiceDate })
+          .getMany()
+      : [];
+    const rewardHistory = customerIds.length
+      ? await manager.createQueryBuilder(CustomerRewardHistory, 'reward')
+          .where('reward.customer_id IN (:...customerIds)', { customerIds })
+          .andWhere('(reward.reward_date > :earliestInvoiceDate OR reward.delivered_date > :earliestInvoiceDate)', { earliestInvoiceDate })
+          .getMany()
+      : [];
+
+    const blockers: Array<{
+      code: string;
+      invoice_id?: number;
+      customer_id?: number;
+      message: string;
+    }> = [];
+    const rows: Array<Record<string, unknown> & {
+      invoice_id: number;
+      customer_id: number | null;
+      delta: number;
+    }> = [];
+
+    for (const invoice of invoices) {
+      const invoiceTracking = invoiceTrackingById.get(invoice.id);
+      const customerId = invoice.customer_id ? Number(invoice.customer_id) : null;
+      if (Number(invoice.reward_policy_version || 0) !== 1) {
+        blockers.push({ code: 'legacy_policy', invoice_id: invoice.id, message: `Hóa đơn ${invoice.code} chưa có snapshot chính sách hỗ trợ.` });
+        continue;
+      }
+      if (customerId && invoiceTracking && invoiceTracking.customer_id !== customerId) {
+        blockers.push({ code: 'tracking_customer_mismatch', invoice_id: invoice.id, customer_id: customerId, message: `Sổ tích lũy hóa đơn ${invoice.code} không khớp khách hàng.` });
+        continue;
+      }
+      if (customerId && !invoiceTracking) {
+        blockers.push({ code: 'tracking_missing', invoice_id: invoice.id, customer_id: customerId, message: `Hóa đơn ${invoice.code} chưa có mốc tích lũy để đối soát.` });
+        continue;
+      }
+
+      const { items: currentItems, returns } = await this.getInvoiceRewardInputs(manager, invoice);
+      const oldTarget = calculateInvoiceRewardAccumulation(invoice, currentItems, returns);
+      const newItems = currentItems.map((item) =>
+        item.product_id === dto.product_id
+          ? Object.assign(Object.create(Object.getPrototypeOf(item)), item, {
+              exclude_from_reward: dto.exclude_from_reward,
+            })
+          : item,
+      );
+      const newTarget = calculateInvoiceRewardAccumulation(invoice, newItems, returns);
+      const trackedAmount = customerId
+        ? Number(invoiceTracking?.accumulated_amount || 0)
+        : 0;
+      const trackedTarget = customerId ? newTarget : 0;
+      const delta = customerId
+        ? roundRewardMoney(trackedTarget - trackedAmount)
+        : 0;
+      const invoiceDate = new Date(invoice.sale_date || invoice.created_at);
+
+      if (customerId) {
+        const resetAfterSale = resetHistory.some((entry) =>
+          entry.customer_id === customerId && new Date(entry.created_at) > invoiceDate,
+        );
+        if (resetAfterSale) {
+          blockers.push({ code: 'reward_reset_after_invoice', invoice_id: invoice.id, customer_id: customerId, message: `Khách của hóa đơn ${invoice.code} đã có lịch sử xóa tích lũy sau ngày bán.` });
+        }
+        const giftAfterSale = rewardHistory.some((entry) => {
+          if (entry.customer_id !== customerId || entry.gift_status !== 'delivered') return false;
+          const rewardDate = entry.delivered_date || entry.reward_date;
+          return rewardDate && new Date(rewardDate) > invoiceDate;
+        });
+        if (giftAfterSale) {
+          blockers.push({ code: 'reward_gift_after_invoice', invoice_id: invoice.id, customer_id: customerId, message: `Khách của hóa đơn ${invoice.code} đã nhận quà sau ngày bán.` });
+        }
+      }
+
+      const productLineValue = currentItems
+        .filter((item) => item.product_id === dto.product_id)
+        .reduce((sum, item) => {
+          const baseQuantity = Number(
+            item.base_quantity ?? item.quantity * Number(item.conversion_factor || 1),
+          );
+          const returnedQuantity = returns
+            .filter((returned) => returned.sales_invoice_item_id === item.id)
+            .reduce((total, returned) => total + Number(
+              returned.base_quantity ?? returned.quantity * Number(returned.conversion_factor || 1),
+            ), 0);
+          const remainingRatio = baseQuantity > 0
+            ? Math.max(0, baseQuantity - returnedQuantity) / baseQuantity
+            : 0;
+          return sum + Math.max(0, Number(item.total_price || 0)) * remainingRatio;
+        }, 0);
+      rows.push({
+        invoice_id: invoice.id,
+        invoice_code: invoice.code,
+        sale_date: invoiceDate.toISOString(),
+        status: invoice.status,
+        customer_id: customerId,
+        customer_name: invoice.customer_name,
+        paid_amount: Number(invoice.partial_payment_amount || 0),
+        product_line_value: roundRewardMoney(productLineValue),
+        returns_count: returns.length,
+        accumulated_before: trackedAmount,
+        calculated_before: oldTarget,
+        accumulated_after: trackedTarget,
+        delta,
+      });
+    }
+
+    const customerSummaries = customerIds.map((customerId) => {
+      const customerRows = rows.filter((row) => row.customer_id === customerId);
+      const delta = roundRewardMoney(customerRows.reduce((sum, row) => sum + row.delta, 0));
+      const tracking = customerTrackingById.get(customerId);
+      const pendingBefore = Number(tracking?.pending_amount || 0);
+      const totalBefore = Number(tracking?.total_accumulated || 0);
+      return {
+        customer_id: customerId,
+        customer_name: customerRows[0]?.customer_name,
+        invoice_count: customerRows.length,
+        pending_before: pendingBefore,
+        delta,
+        pending_after: roundRewardMoney(pendingBefore + delta),
+        total_before: totalBefore,
+        total_after: roundRewardMoney(totalBefore + delta),
+      };
+    });
+    for (const summary of customerSummaries) {
+      if (![summary.pending_after, summary.total_after].every(Number.isFinite) ||
+          summary.pending_after < 0 || summary.total_after < 0) {
+        blockers.push({
+          code: 'negative_reward_balance',
+          customer_id: summary.customer_id,
+          message: `Điều chỉnh sẽ làm số dư tích lũy của khách ${summary.customer_name || summary.customer_id} âm.`,
+        });
+      }
+    }
+
+    const signatureInput = {
+      product_id: dto.product_id,
+      exclude_from_reward: dto.exclude_from_reward,
+      rows: rows.map((row) => ({
+        invoice_id: row.invoice_id,
+        customer_id: row.customer_id,
+        sale_date: row.sale_date,
+        paid_amount: row.paid_amount,
+        product_line_value: row.product_line_value,
+        returns_count: row.returns_count,
+        accumulated_before: row.accumulated_before,
+        calculated_before: row.calculated_before,
+        accumulated_after: row.accumulated_after,
+        delta: row.delta,
+      })),
+      customers: customerSummaries,
+      blocker_codes: blockers.map((blocker) => `${blocker.code}:${blocker.invoice_id || blocker.customer_id || 0}`).sort(),
+    };
+    const preview_signature = createHash('sha256')
+      .update(JSON.stringify(signatureInput))
+      .digest('hex');
+
+    return {
+      product_id: dto.product_id,
+      product_name: product.trade_name || product.name,
+      exclude_from_reward: dto.exclude_from_reward,
+      invoice_ids: rows.map((row) => row.invoice_id),
+      invoice_count: rows.length,
+      rows,
+      customers: customerSummaries,
+      blockers,
+      preview_signature,
+    };
+  }
+
+  /** Đồng bộ snapshot và sổ tích lũy cùng audit trong một transaction. */
+  async applyProductExclusionSync(dto: ApplyProductExclusionSyncDto, userId: number) {
+    return this.rewardTrackingRepository.manager.transaction(async (manager) => {
+      const firstPreview = await this.buildProductExclusionSyncPreview(manager, dto);
+      if (firstPreview.preview_signature !== dto.preview_signature) {
+        throw new ConflictException('Dữ liệu đã đổi từ lúc xem trước; hãy tải lại preview.');
+      }
+
+      for (const invoiceId of [...firstPreview.invoice_ids].sort((a, b) => a - b)) {
+        await manager.findOne(SalesInvoice, {
+          where: { id: invoiceId },
+          lock: { mode: 'pessimistic_write' },
+        });
+      }
+      const product = await manager.findOne(Product, {
+        where: { id: dto.product_id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!product || product.exclude_from_reward !== dto.exclude_from_reward) {
+        throw new ConflictException('Cờ sản phẩm đã đổi; hãy tải lại preview.');
+      }
+
+      const customerIds = [...new Set(
+        firstPreview.rows
+          .map((row) => Number(row.customer_id || 0))
+          .filter(Boolean),
+      )].sort((a, b) => a - b);
+      for (const customerId of customerIds) {
+        await manager.createQueryBuilder()
+          .insert()
+          .into(CustomerRewardTracking)
+          .values({ customer_id: customerId, pending_amount: 0, total_accumulated: 0, reward_count: 0 })
+          .orIgnore()
+          .execute();
+        await manager.findOne(CustomerRewardTracking, {
+          where: { customer_id: customerId },
+          lock: { mode: 'pessimistic_write' },
+        });
+      }
+
+      const preview = await this.buildProductExclusionSyncPreview(manager, dto);
+      if (preview.preview_signature !== dto.preview_signature) {
+        throw new ConflictException('Dữ liệu đã đổi từ lúc xem trước; hãy tải lại preview.');
+      }
+      if (preview.blockers.length) {
+        throw new BadRequestException({
+          message: 'Có điều kiện cần đối soát trước khi đồng bộ.',
+          blockers: preview.blockers,
+        });
+      }
+
+      const changes: Array<Record<string, unknown>> = [];
+      for (const invoiceId of [...preview.invoice_ids].sort((a, b) => a - b)) {
+        const invoiceItems = await manager.find(SalesInvoiceItem, {
+          where: { invoice_id: invoiceId, product_id: dto.product_id },
+        });
+        for (const item of invoiceItems) {
+          const from = item.exclude_from_reward === true;
+          if (from === dto.exclude_from_reward) continue;
+          await manager.update(SalesInvoiceItem, item.id, {
+            exclude_from_reward: dto.exclude_from_reward,
+          });
+          changes.push({
+            invoice_id: invoiceId,
+            invoice_item_id: item.id,
+            from_exclude_from_reward: from,
+            to_exclude_from_reward: dto.exclude_from_reward,
+          });
+        }
+        await this.syncInvoiceReward(manager, invoiceId);
+      }
+
+      const audit = manager.create(CustomerRewardPolicyAdjustment, {
+        product_id: dto.product_id,
+        exclude_from_reward: dto.exclude_from_reward,
+        reason: dto.reason.trim(),
+        actor_user_id: userId || null,
+        preview_signature: dto.preview_signature,
+        invoice_ids: preview.invoice_ids,
+        changes: [
+          ...changes,
+          ...preview.rows.map((row) => ({
+            invoice_id: row.invoice_id,
+            customer_id: row.customer_id,
+            delta: row.delta,
+            accumulated_before: row.accumulated_before,
+            accumulated_after: row.accumulated_after,
+          })),
+          ...preview.customers.map((customer) => ({
+            customer_id: customer.customer_id,
+            pending_before: customer.pending_before,
+            pending_after: customer.pending_after,
+            total_before: customer.total_before,
+            total_after: customer.total_after,
+          })),
+        ],
+      });
+      const savedAudit = await manager.save(audit);
+      return {
+        success: true,
+        adjustment_id: savedAudit.id,
+        invoice_count: preview.invoice_count,
+        updated_item_count: changes.length,
+        customers: preview.customers,
+      };
+    });
   }
 
   /**
