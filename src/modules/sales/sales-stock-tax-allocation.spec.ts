@@ -7,6 +7,7 @@ import { InventoryBatch } from '../../entities/inventories.entity';
 import { InventoryReceiptItem } from '../../entities/inventory-receipt-items.entity';
 import { InventoryTransaction } from '../../entities/inventory-transactions.entity';
 import { SalesInvoiceItemStockAllocation } from '../../entities/sales-invoice-item-stock-allocations.entity';
+import { ProductUnitConversion } from '../../entities/product-unit-conversions.entity';
 import { SalesInvoiceItem } from '../../entities/sales-invoice-items.entity';
 import {
   SalesInvoice,
@@ -436,6 +437,7 @@ describe('Báo cáo lợi nhuận theo giá vốn lô', () => {
           { sales_invoice_item_id: 18, inventory_batch_id: 101, quantity: 2, unit_cost: 100, total_cost: 200 },
           { sales_invoice_item_id: 18, inventory_batch_id: 102, quantity: 1, unit_cost: 120, total_cost: 120 },
         ]) };
+        if (entity === ProductUnitConversion) return { find: jest.fn().mockResolvedValue([]) };
         throw new Error('Repository không được hỗ trợ');
       }),
     };

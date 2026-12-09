@@ -15,6 +15,7 @@ import { FarmGiftCost } from '../../entities/farm-gift-cost.entity';
 import { SystemSetting } from '../../entities/system-setting.entity';
 import { SalesInvoiceItemStockAllocation } from '../../entities/sales-invoice-item-stock-allocations.entity';
 import { Product, ProductCostingMethod } from '../../entities/products.entity';
+import { ProductUnitConversion } from '../../entities/product-unit-conversions.entity';
 import { ProductType } from '../../entities/product-types.entity';
 import { SalesReturnItem } from '../../entities/sales-return-items.entity';
 import { SalesInvoiceItem } from '../../entities/sales-invoice-items.entity';
@@ -774,6 +775,107 @@ export class StoreProfitReportService {
     return `${invoiceId}:product:${productId ?? item?.product_id}`;
   }
 
+  /**
+   * Lấy hệ số quy đổi đơn vị Bao của từng sản phẩm.
+   * Chỉ trả về sản phẩm thực sự khai báo đơn vị chứa chữ "Bao" với hệ số > 1,
+   * nhờ vậy báo cáo không tự quy đổi sản phẩm bán theo chai/gói/hộp.
+   */
+  private async loadBagConversions(
+    productIds: number[],
+  ): Promise<Map<number, { unit_name: string; factor: number }>> {
+    const bagConversions = new Map<
+      number,
+      { unit_name: string; factor: number }
+    >();
+    const ids = [...new Set(productIds.filter((id) => Number(id) > 0))];
+    if (!ids.length) return bagConversions;
+
+    const conversions = await this.salesInvoiceRepository.manager
+      .getRepository(ProductUnitConversion)
+      .find({ where: { product_id: In(ids) }, relations: ['unit'] });
+
+    // Ưu tiên đơn vị dùng để bán hàng, sau đó tới hệ số lớn nhất
+    const sortedConversions = [...conversions].sort((a, b) => {
+      if (a.is_sales_unit !== b.is_sales_unit) return a.is_sales_unit ? -1 : 1;
+      return Number(b.conversion_factor) - Number(a.conversion_factor);
+    });
+
+    for (const conversion of sortedConversions) {
+      if (bagConversions.has(conversion.product_id)) continue;
+
+      const unitName = conversion.unit_name || conversion.unit?.name || '';
+      if (!unitName.toLowerCase().includes('bao')) continue;
+
+      const factor = Number(conversion.conversion_factor);
+      if (!Number.isFinite(factor) || factor <= 1) continue;
+
+      bagConversions.set(conversion.product_id, { unit_name: unitName, factor });
+    }
+
+    return bagConversions;
+  }
+
+  /**
+   * Xác định đơn vị quy đổi hiển thị cho một dòng hóa đơn.
+   * - Bán theo đơn vị cơ sở (Kg): quy đổi sang đơn vị đối ứng (Bao) nếu dòng hàng
+   *   hoặc sản phẩm thực sự khai báo đơn vị Bao.
+   * - Bán theo đơn vị quy đổi (Bao): quy đổi ngược về đơn vị cơ sở.
+   * Trả về undefined với sản phẩm bán theo chai/gói/hộp để báo cáo hiển thị
+   * đúng đơn vị cơ sở, không tự chia cho hệ số Bao mặc định.
+   */
+  private resolveItemConversion(params: {
+    netQuantity: number;
+    unitPrice: number;
+    saleFactor: number;
+    otherUnitName?: string | undefined;
+    otherUnitFactor?: number | undefined;
+    baseUnitName?: string | undefined;
+    bagConversion?: { unit_name: string; factor: number } | undefined;
+  }):
+    | {
+        converted_unit_name: string;
+        converted_quantity: number;
+        converted_unit_price: number;
+      }
+    | undefined {
+    const isBaseSaleUnit = params.saleFactor === 1;
+    let convertedUnitName: string | undefined;
+    let convertedFactor = 0;
+
+    if (isBaseSaleUnit) {
+      const otherUnitFactor = Number(params.otherUnitFactor ?? 0);
+      const otherUnitName =
+        params.otherUnitName ||
+        (otherUnitFactor > 1 ? params.bagConversion?.unit_name : undefined);
+      if (
+        otherUnitName &&
+        Number.isFinite(otherUnitFactor) &&
+        otherUnitFactor > 1
+      ) {
+        convertedUnitName = otherUnitName;
+        convertedFactor = otherUnitFactor;
+      }
+    } else if (params.baseUnitName) {
+      convertedUnitName = params.baseUnitName;
+      convertedFactor = params.saleFactor;
+    }
+
+    if (!convertedUnitName || convertedFactor <= 0) return undefined;
+
+    const convertedQuantity = isBaseSaleUnit
+      ? params.netQuantity / convertedFactor
+      : params.netQuantity * convertedFactor;
+    const convertedUnitPrice = isBaseSaleUnit
+      ? params.unitPrice * convertedFactor
+      : params.unitPrice / convertedFactor;
+
+    return {
+      converted_unit_name: convertedUnitName,
+      converted_quantity: Math.round(convertedQuantity * 100) / 100,
+      converted_unit_price: Math.round(convertedUnitPrice * 100) / 100,
+    };
+  }
+
   private async getApprovedReturnStats(invoiceIds: number[]): Promise<
     Map<
       string,
@@ -874,7 +976,7 @@ export class StoreProfitReportService {
       // Lấy hóa đơn với items và product info
       const invoice = await this.salesInvoiceRepository.findOne({
         where: { id: invoiceId },
-        relations: ['items', 'items.product'],
+        relations: ['items', 'items.product', 'items.product.unit'],
       });
 
       if (!invoice) {
@@ -897,6 +999,10 @@ export class StoreProfitReportService {
       const invoiceItemsGross = (invoice.items || []).reduce(
         (sum, item) => sum + Number(item.total_price || 0),
         0,
+      );
+      // Hệ số quy đổi Bao khai báo của các sản phẩm trong hóa đơn
+      const bagConversions = await this.loadBagConversions(
+        (invoice.items || []).map((item) => item.product_id),
       );
 
       for (const item of invoice.items || []) {
@@ -932,9 +1038,27 @@ export class StoreProfitReportService {
         const productName =
           item.product?.trade_name || item.product?.name || 'Unknown';
 
+        // Đơn vị bán thực tế của dòng hàng (Kg, Bao, Chai...)
+        const saleUnitName = item.unit_name || item.product?.unit?.name;
+        const saleFactor = Number(item.conversion_factor ?? 1) || 1;
+        // Chỉ quy đổi khi dòng hàng/sản phẩm thực sự khai báo đơn vị quy đổi (VD: Bao)
+        const conversion = this.resolveItemConversion({
+          netQuantity,
+          unitPrice: Number(item.unit_price),
+          saleFactor,
+          otherUnitName: item.other_unit_name,
+          otherUnitFactor: Number(item.other_unit_factor ?? 0),
+          baseUnitName: item.product?.unit?.name,
+          bagConversion: bagConversions.get(item.product_id),
+        });
+
         itemDetails.push({
           product_name: productName,
           quantity: netQuantity,
+          unit_name: saleUnitName,
+          converted_quantity: conversion?.converted_quantity,
+          converted_unit_name: conversion?.converted_unit_name,
+          converted_unit_price: conversion?.converted_unit_price,
           unit_price: item.unit_price,
           avg_cost: avgCost,
           cogs: itemCOGS,
@@ -1295,23 +1419,30 @@ export class StoreProfitReportService {
         }));
 
       // Top products
-      const topProducts: TopProductProfitDto[] = Array.from(
-        productProfitMap.values(),
-      )
+      const topProductRows = Array.from(productProfitMap.values())
         .sort((a, b) => b.profit - a.profit)
-        .slice(0, 10)
-        .map((p) => ({
+        .slice(0, 10);
+      // Hệ số quy đổi Bao của từng sản phẩm để hiển thị kèm số bao (sản phẩm bán theo chai/gói/hộp không có Bao)
+      const bagConversions = await this.loadBagConversions(
+        topProductRows.map((product) => product.id),
+      );
+      const topProducts: TopProductProfitDto[] = topProductRows.map((p) => {
+        const bagConversion = bagConversions.get(p.id);
+        return {
           product_id: p.id,
           product_name: p.name,
           quantity_sold: p.quantity,
           unit_name: p.unitName,
+          conversion_unit_name: bagConversion?.unit_name,
+          conversion_factor: bagConversion?.factor,
           total_revenue: p.revenue,
           total_profit: p.profit,
           margin:
             p.revenue > 0
               ? Math.round((p.profit / p.revenue) * 10000) / 100
               : 0,
-        }));
+        };
+      });
 
       const summary: ProfitSummaryDto = {
         total_invoices: invoices.length,

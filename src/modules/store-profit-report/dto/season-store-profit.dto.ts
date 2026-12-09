@@ -73,6 +73,12 @@ export class TopProductProfitDto {
   @ApiProperty({ description: 'Đơn vị tính cơ sở', example: 'Kg', required: false })
   unit_name?: string | undefined;
 
+  @ApiProperty({ description: 'Tên đơn vị quy đổi Bao của sản phẩm (chỉ có khi sản phẩm khai báo quy đổi Bao)', example: 'Bao', required: false })
+  conversion_unit_name?: string | undefined;
+
+  @ApiProperty({ description: 'Hệ số quy đổi của đơn vị Bao về đơn vị cơ sở (VD: 1 Bao = 50 Kg)', example: 50, required: false })
+  conversion_factor?: number | undefined;
+
   @ApiProperty({ description: 'Tổng doanh thu', example: 75000000 })
   total_revenue!: number;
 

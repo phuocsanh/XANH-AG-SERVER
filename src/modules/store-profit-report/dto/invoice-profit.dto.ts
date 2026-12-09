@@ -10,6 +10,18 @@ export class InvoiceItemProfitDto {
   @ApiProperty({ description: 'Số lượng', example: 10 })
   quantity!: number;
 
+  @ApiProperty({ description: 'Đơn vị bán của dòng hàng (VD: Kg, Bao, Chai)', example: 'Kg', required: false })
+  unit_name?: string | undefined;
+
+  @ApiProperty({ description: 'Số lượng quy đổi theo đơn vị đối ứng (chỉ có khi dòng hàng có đơn vị quy đổi)', example: 5, required: false })
+  converted_quantity?: number | undefined;
+
+  @ApiProperty({ description: 'Tên đơn vị đối ứng dùng để hiển thị quy đổi', example: 'Bao', required: false })
+  converted_unit_name?: string | undefined;
+
+  @ApiProperty({ description: 'Giá bán quy đổi theo đơn vị đối ứng', example: 250000, required: false })
+  converted_unit_price?: number | undefined;
+
   @ApiProperty({ description: 'Giá bán/đơn vị', example: 150000 })
   unit_price!: number;
 
