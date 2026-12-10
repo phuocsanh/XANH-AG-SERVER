@@ -20,4 +20,9 @@ export class SearchRewardDto {
   @IsOptional()
   @IsString()
   reward_type?: string;
+
+  /** Lọc theo mùa vụ đóng góp vào phần quà tặng */
+  @IsOptional()
+  @IsNumber()
+  season_id?: number;
 }

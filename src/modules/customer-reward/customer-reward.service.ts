@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Brackets, EntityManager, QueryRunner, In } from 'typeorm';
+import { Repository, Brackets, EntityManager, QueryRunner, In, SelectQueryBuilder } from 'typeorm';
 import { CustomerRewardInvoiceTracking } from '../../entities/customer-reward-invoice-tracking.entity';
 import { SalesInvoice, SalesInvoiceStatus, SalesPaymentStatus } from '../../entities/sales-invoices.entity';
 import { SalesInvoiceItem } from '../../entities/sales-invoice-items.entity';
@@ -1469,15 +1469,15 @@ export class CustomerRewardService {
   }
 
   /**
-   * Truy vấn lịch sử quà tặng tập trung
+   * Áp dụng bộ lọc dùng chung cho truy vấn lịch sử quà tặng
+   * (danh sách và phần thống kê giá trị quà dùng cùng bộ lọc để số liệu luôn khớp)
+   * Lưu ý: queryBuilder phải join sẵn alias 'customer'
    */
-  async searchRewardHistory(searchDto: SearchRewardDto) {
-    const { page = 1, limit = 10, customer_name, customer_phone, reward_type } = searchDto;
-    const skip = (page - 1) * limit;
-
-    const queryBuilder = this.rewardHistoryRepository.createQueryBuilder('rh')
-      .leftJoinAndSelect('rh.customer', 'customer')
-      .orderBy('rh.reward_date', 'DESC');
+  private applyRewardHistoryFilters(
+    queryBuilder: SelectQueryBuilder<CustomerRewardHistory>,
+    searchDto: SearchRewardDto,
+  ) {
+    const { customer_name, customer_phone, reward_type, season_id } = searchDto;
 
     if (reward_type) {
       if (reward_type === 'ACCUMULATION_REWARD') {
@@ -1486,6 +1486,13 @@ export class CustomerRewardService {
       } else {
         queryBuilder.andWhere('rh.reward_type = :reward_type', { reward_type });
       }
+    }
+
+    // Lọc theo mùa vụ đóng góp (cột JSONB season_ids chứa danh sách ID mùa vụ)
+    if (season_id) {
+      queryBuilder.andWhere('rh.season_ids @> CAST(:seasonIdsJson AS jsonb)', {
+        seasonIdsJson: JSON.stringify([Number(season_id)]),
+      });
     }
 
     if (customer_name || customer_phone) {
@@ -1503,6 +1510,22 @@ export class CustomerRewardService {
       }));
     }
 
+    return queryBuilder;
+  }
+
+  /**
+   * Truy vấn lịch sử quà tặng tập trung
+   */
+  async searchRewardHistory(searchDto: SearchRewardDto) {
+    const { page = 1, limit = 10 } = searchDto;
+    const skip = (page - 1) * limit;
+
+    const queryBuilder = this.rewardHistoryRepository.createQueryBuilder('rh')
+      .leftJoinAndSelect('rh.customer', 'customer')
+      .orderBy('rh.reward_date', 'DESC');
+
+    this.applyRewardHistoryFilters(queryBuilder, searchDto);
+
     const [items, total] = await queryBuilder
       .skip(skip)
       .take(limit)
@@ -1514,6 +1537,57 @@ export class CustomerRewardService {
       page,
       limit,
     };
+  }
+
+  /**
+   * Thống kê tổng giá trị quà tặng theo trạng thái trao quà
+   * (chưa giao / đã giao / đã hủy) — dùng chung bộ lọc với danh sách (mùa vụ, khách hàng, loại quà)
+   */
+  async summarizeRewardHistory(searchDto: SearchRewardDto) {
+    const queryBuilder = this.rewardHistoryRepository.createQueryBuilder('rh')
+      .leftJoin('rh.customer', 'customer')
+      .select('rh.gift_status', 'gift_status')
+      .addSelect('COUNT(rh.id)', 'gift_count')
+      .addSelect('COALESCE(SUM(rh.gift_value), 0)', 'total_value')
+      .groupBy('rh.gift_status');
+
+    this.applyRewardHistoryFilters(queryBuilder, searchDto);
+
+    const rows = await queryBuilder.getRawMany<{
+      gift_status: string | null;
+      gift_count: string;
+      total_value: string;
+    }>();
+
+    const emptyBucket = () => ({ count: 0, total_value: 0 });
+    const summary = {
+      pending: emptyBucket(),
+      delivered: emptyBucket(),
+      cancelled: emptyBucket(),
+      total: emptyBucket(),
+    };
+
+    for (const row of rows) {
+      const count = Number(row.gift_count || 0);
+      const totalValue = Number(row.total_value || 0);
+
+      // Bản ghi cũ chưa có gift_status được coi như "chờ trao"
+      const status = row.gift_status || 'pending';
+      const bucket =
+        status === 'delivered'
+          ? summary.delivered
+          : status === 'cancelled'
+            ? summary.cancelled
+            : summary.pending;
+
+      bucket.count += count;
+      bucket.total_value += totalValue;
+
+      summary.total.count += count;
+      summary.total.total_value += totalValue;
+    }
+
+    return summary;
   }
 
   /**

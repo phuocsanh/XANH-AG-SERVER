@@ -81,6 +81,13 @@ export class CustomerRewardController {
     return this.customerRewardService.applyProductExclusionSync(dto, user.id);
   }
 
+  /** Thống kê tổng giá trị quà tặng theo trạng thái trao quà (chưa giao / đã giao) */
+  @Post('history/summary')
+  @RequirePermissions('sales:read')
+  summarizeRewardHistory(@Body() searchDto: SearchRewardDto) {
+    return this.customerRewardService.summarizeRewardHistory(searchDto);
+  }
+
   @Post('history')
   @RequirePermissions('sales:read')
   searchRewardHistory(@Body() searchDto: SearchRewardDto) {
