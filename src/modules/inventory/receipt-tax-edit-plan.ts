@@ -86,6 +86,33 @@ export const RECEIPT_TAX_EDIT_PLAN_SQL = `
               AND origin.original_quantity=movement.quantity))
         OR (movement.deleted_at IS NULL AND movement.type='OUT'
           AND movement.reference_type='SALE' AND movement.quantity<0)
+        OR (movement.deleted_at IS NULL AND movement.type='OUT'
+          AND movement.reference_type='RECEIPT_CANCELLATION' AND movement.quantity<0
+          AND EXISTS (SELECT 1 FROM inventory_receipts cancelled_receipt
+            WHERE cancelled_receipt.id=movement.reference_id
+              AND cancelled_receipt.status='cancelled' AND cancelled_receipt.deleted_at IS NULL
+              AND (SELECT COUNT(*) FROM inventory_transactions cancellation
+                WHERE cancellation.product_id=movement.product_id
+                  AND cancellation.type='OUT'
+                  AND cancellation.reference_type='RECEIPT_CANCELLATION'
+                  AND cancellation.reference_id=cancelled_receipt.id
+                  AND cancellation.deleted_at IS NULL)
+                = (SELECT COUNT(*) FROM inventory_receipt_items cancelled_item
+                  WHERE cancelled_item.receipt_id=cancelled_receipt.id
+                    AND cancelled_item.product_id=movement.product_id
+                    AND cancelled_item.deleted_at IS NULL)
+              AND (SELECT SUM(-cancellation.quantity) FROM inventory_transactions cancellation
+                WHERE cancellation.product_id=movement.product_id
+                  AND cancellation.type='OUT'
+                  AND cancellation.reference_type='RECEIPT_CANCELLATION'
+                  AND cancellation.reference_id=cancelled_receipt.id
+                  AND cancellation.deleted_at IS NULL)
+                = (SELECT SUM(COALESCE(cancelled_item.base_quantity,
+                    cancelled_item.quantity * COALESCE(cancelled_item.conversion_factor,1)))
+                  FROM inventory_receipt_items cancelled_item
+                  WHERE cancelled_item.receipt_id=cancelled_receipt.id
+                    AND cancelled_item.product_id=movement.product_id
+                    AND cancelled_item.deleted_at IS NULL)))
       ),false)
     )
     AND NOT EXISTS (

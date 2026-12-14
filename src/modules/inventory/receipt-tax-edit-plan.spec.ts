@@ -134,6 +134,42 @@ describePostgres('approved receipt taxable quantity edit plan', () => {
     expect(await plan()).toHaveLength(1);
   });
 
+  it('allows a cancelled receipt outflow when its source receipt and quantity match', async () => {
+    await runner.query("INSERT INTO inventory_receipts VALUES(2,'cancelled',NULL)");
+    await runner.query(
+      "INSERT INTO inventory_receipt_items VALUES(2,2,1,10,1,0,10,'LOT-2',NULL)",
+    );
+    await runner.query(
+      "INSERT INTO inventories VALUES(2,1,2,'LOT-2',10,0,0,NULL)",
+    );
+    await runner.query(
+      "INSERT INTO inventory_transactions(product_id,type,quantity,reference_type,reference_id,receipt_item_id) VALUES(1,'IN',10,'STOCK_IN',2,2)",
+    );
+    await runner.query(
+      "INSERT INTO inventory_transactions(product_id,type,quantity,reference_type,reference_id) VALUES(1,'OUT',-10,'RECEIPT_CANCELLATION',2)",
+    );
+
+    expect(await plan(3)).toHaveLength(1);
+  });
+
+  it('rejects a cancelled receipt outflow when the quantity does not match its source lines', async () => {
+    await runner.query("INSERT INTO inventory_receipts VALUES(2,'cancelled',NULL)");
+    await runner.query(
+      "INSERT INTO inventory_receipt_items VALUES(2,2,1,10,1,0,10,'LOT-2',NULL)",
+    );
+    await runner.query(
+      "INSERT INTO inventories VALUES(2,1,2,'LOT-2',10,0,0,NULL)",
+    );
+    await runner.query(
+      "INSERT INTO inventory_transactions(product_id,type,quantity,reference_type,reference_id,receipt_item_id) VALUES(1,'IN',10,'STOCK_IN',2,2)",
+    );
+    await runner.query(
+      "INSERT INTO inventory_transactions(product_id,type,quantity,reference_type,reference_id) VALUES(1,'OUT',-9,'RECEIPT_CANCELLATION',2)",
+    );
+
+    expect(await plan(3)).toHaveLength(0);
+  });
+
   it('rejects duplicate movements that would reuse a single allocation set', async () => {
     await addUsedSecondBatchAndSale([10, 10], [10]);
     expect(await plan()).toHaveLength(0);
