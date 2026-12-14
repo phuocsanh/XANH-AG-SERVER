@@ -5322,7 +5322,12 @@ export class InventoryService {
           if (updateData.vat_unit_cost !== undefined) {
             await this.recalculateAverageVatInputCost(lockedItem.product_id, runner);
           }
-          if (updateData.tax_selling_price !== undefined) {
+          // Khi dòng nhập chưa được phân loại thuế, chỉ lưu GBKT làm dữ liệu
+          // nguồn trước. Snapshot hóa đơn sẽ được cập nhật sau khi backfill SL Thuế.
+          if (
+            updateData.tax_selling_price !== undefined &&
+            Number(lockedItem.taxable_quantity || 0) > 0
+          ) {
             await this.syncSoldInvoiceTaxSnapshotsForReceiptItem(id, runner);
           }
         }
@@ -5409,11 +5414,31 @@ export class InventoryService {
       where: [{ receipt_item_id: item.id }, { inventory_batch_id: batch.id }],
       order: { id: 'ASC' },
     });
+    const canInferMissingTaxAsZero =
+      Number(item.taxable_quantity || 0) === 0 &&
+      Number(batch.taxable_remaining_quantity || 0) === 0;
+    const isSourceAllocation = (allocation: SalesInvoiceItemStockAllocation) =>
+      Number(allocation.inventory_batch_id) === Number(batch.id) &&
+      Number(allocation.receipt_item_id) === Number(item.id);
+    const getExistingAllocationTax = (
+      allocation: SalesInvoiceItemStockAllocation,
+    ): number => {
+      if (allocation.taxable_quantity != null) {
+        return Number(allocation.taxable_quantity);
+      }
+      // Snapshot cũ chỉ suy ra là 0 khi cả phiếu nhập lẫn tồn thuế hiện tại
+      // của đúng lô đều bằng 0; trường hợp khác phải dừng để đối soát.
+      if (canInferMissingTaxAsZero && isSourceAllocation(allocation)) return 0;
+      throw new BadRequestException(
+        `Phân bổ lô #${allocation.id} thiếu snapshot thuế; cần đối soát.`,
+      );
+    };
     if (!sourceAllocations.length || sourceAllocations.some((allocation) =>
       Number(allocation.inventory_batch_id) !== Number(batch.id) ||
       Number(allocation.receipt_item_id) !== Number(item.id) ||
       Number(allocation.product_id) !== Number(item.product_id) ||
-      allocation.taxable_quantity == null)) {
+      (allocation.taxable_quantity == null &&
+        !(canInferMissingTaxAsZero && isSourceAllocation(allocation))))) {
       throw new BadRequestException('Phân bổ bán của lô thiếu hoặc không khớp nguồn nhập; cần đối soát.');
     }
     const invoiceItemIds = [...new Set(sourceAllocations.map((row) => Number(row.sales_invoice_item_id)))];
@@ -5459,9 +5484,12 @@ export class InventoryService {
         const factor = Number(saleItem.conversion_factor ?? 1);
         const expectedQuantity = Number(saleItem.base_quantity ?? Number(saleItem.quantity) * factor);
         const sourceQuantity = sources.reduce((sum, row) => sum + Number(row.quantity), 0);
-        const sourceTax = sources.reduce((sum, row) => sum + Number(row.taxable_quantity), 0);
+        const sourceTax = sources.reduce(
+          (sum, row) => sum + getExistingAllocationTax(row),
+          0,
+        );
         const storedTax = Number(saleItem.taxable_quantity);
-        if (!sources.length || sources.some((row) => row.taxable_quantity == null) ||
+        if (!sources.length ||
             !Number.isFinite(factor) || factor <= 0 || !Number.isFinite(storedTax) ||
             Math.abs(sourceQuantity - expectedQuantity) > 0.00005 ||
             (Math.abs(storedTax * factor - sourceTax) > 0.00005 &&
@@ -5498,7 +5526,7 @@ export class InventoryService {
           const matchesBatch = Number(snapshot.sourceBatchId) === Number(batch.id);
           const matchesReceipt = Number(snapshot.sourceReceiptItemId) === Number(item.id);
           if (!matchesBatch && !matchesReceipt) return;
-          if (snapshot.taxableQuantity == null ||
+          if ((snapshot.taxableQuantity == null && !canInferMissingTaxAsZero) ||
               (snapshot.sourceBatchId && !matchesBatch) || (snapshot.sourceReceiptItemId && !matchesReceipt)) {
             throw new BadRequestException(`Phiếu trả #${header.id} có nguồn lô không khớp.`);
           }
@@ -5507,7 +5535,7 @@ export class InventoryService {
             salesInvoiceItemId: saleItemId,
             batchId: Number(snapshot.batchId),
             quantity: Number(snapshot.quantity),
-            taxableQuantity: Number(snapshot.taxableQuantity),
+            taxableQuantity: Number(snapshot.taxableQuantity ?? 0),
             createdAt: header.created_at,
             snapshotIndex,
           });
@@ -5525,7 +5553,7 @@ export class InventoryService {
         id: row.id,
         salesInvoiceItemId: Number(row.sales_invoice_item_id),
         quantity: Number(row.quantity),
-        taxableQuantity: Number(row.taxable_quantity),
+        taxableQuantity: getExistingAllocationTax(row),
         createdAt: row.created_at,
       })),
       returns: returnRows,
@@ -7930,6 +7958,7 @@ export class InventoryService {
   async syncTaxableDataV2(startDate?: string): Promise<{
     productsUpdated: number;
     salesItemsUpdated: number;
+    failedProductIds: number[];
   }> {
     const filterDate = startDate || '2026-01-01';
     this.logger.log(
@@ -7953,27 +7982,37 @@ export class InventoryService {
 
     if (ids.length === 0) {
       this.logger.log('ℹ️ Không tìm thấy sản phẩm nào thỏa mãn điều kiện.');
-      return { productsUpdated: 0, salesItemsUpdated: 0 };
+      return { productsUpdated: 0, salesItemsUpdated: 0, failedProductIds: [] };
     }
 
     this.logger.log(`🔍 Tìm thấy ${ids.length} sản phẩm cần đồng bộ.`);
 
     let productsUpdated = 0;
     let salesItemsUpdated = 0;
+    const failedProductIds: number[] = [];
 
     for (const productId of ids) {
-      const result = await this.syncTaxableDataForProduct(
-        productId,
-        filterDate,
-      );
-      if (result.productUpdated) productsUpdated++;
-      salesItemsUpdated += result.salesItemsUpdated;
+      try {
+        const result = await this.syncTaxableDataForProduct(
+          Number(productId),
+          filterDate,
+        );
+        if (result.productUpdated) productsUpdated++;
+        salesItemsUpdated += result.salesItemsUpdated;
+      } catch (error) {
+        const failedProductId = Number(productId);
+        failedProductIds.push(failedProductId);
+        this.logger.error(
+          `❌ Lỗi đồng bộ tồn kho thuế sản phẩm #${failedProductId}; tiếp tục sản phẩm kế tiếp.`,
+          error instanceof Error ? error.stack : undefined,
+        );
+      }
     }
 
     this.logger.log(
-      `✅ [V2] Hoàn tất: ${productsUpdated} sản phẩm, ${salesItemsUpdated} item hóa đơn.`,
+      `✅ [V2] Hoàn tất: ${productsUpdated} sản phẩm, ${salesItemsUpdated} item hóa đơn, ${failedProductIds.length} sản phẩm lỗi.`,
     );
-    return { productsUpdated, salesItemsUpdated };
+    return { productsUpdated, salesItemsUpdated, failedProductIds };
   }
 
   async syncTaxableDataForProductsUsingConfiguredCutover(

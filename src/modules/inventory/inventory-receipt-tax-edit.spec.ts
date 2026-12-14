@@ -277,6 +277,24 @@ describe('InventoryService.updateReceiptItem tax edits', () => {
     expect(h.recalculateVat).not.toHaveBeenCalled();
   });
 
+  it('cho lưu GBKT nguồn trước khi dòng nhập được phân loại có thuế', async () => {
+    const h = setup();
+    h.item.taxable_quantity = 0;
+    h.item.tax_selling_price = 0;
+    const sync = jest.spyOn(h.service as any, 'syncSoldInvoiceTaxSnapshotsForReceiptItem')
+      .mockResolvedValue(undefined);
+
+    await h.service.updateReceiptItem(11, { tax_selling_price: 30 }, 42);
+
+    expect(h.queryRunner.manager.update).toHaveBeenCalledWith(
+      InventoryReceiptItem,
+      11,
+      { tax_selling_price: 30 },
+    );
+    expect(sync).not.toHaveBeenCalled();
+    expect(h.queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
+  });
+
   it('rollback cả giá phiếu nhập khi snapshot hóa đơn không đối soát được', async () => {
     const h = setup();
     jest.spyOn(h.service as any, 'syncSoldInvoiceTaxSnapshotsForReceiptItem')
@@ -361,11 +379,16 @@ describe('InventoryService đồng bộ thuế phiếu nhập đã bán và tr�
     expect(manager.update).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])('cập nhật bán/trả và tồn thuế cùng giao dịch, lô hoàn mới=%s', async (newReturnBatch) => {
+  it.each([
+    { newReturnBatch: false, missingTaxSnapshot: false },
+    { newReturnBatch: true, missingTaxSnapshot: false },
+    { newReturnBatch: false, missingTaxSnapshot: true },
+    { newReturnBatch: true, missingTaxSnapshot: true },
+  ])('cập nhật bán/trả và tồn thuế cùng giao dịch: lô hoàn mới=$newReturnBatch, thiếu snapshot cũ=$missingTaxSnapshot', async ({ newReturnBatch, missingTaxSnapshot }) => {
     const receipt = { id: 7, status: ReceiptStatus.APPROVED, code: 'R-7' };
     const item = Object.assign(new InventoryReceiptItem(), {
       id: 11, receipt_id: 7, product_id: 3, quantity: 100,
-      taxable_quantity: 0, tax_selling_price: 200, conversion_factor: 1,
+      taxable_quantity: 0, tax_selling_price: 0, conversion_factor: 1,
       batch_number: 'LOT-7', receipt,
     });
     const product = Object.assign(new Product(), {
@@ -386,7 +409,8 @@ describe('InventoryService đồng bộ thuế phiếu nhập đã bán và tr�
     });
     const allocation = Object.assign(new SalesInvoiceItemStockAllocation(), {
       id: 31, invoice_id: 41, sales_invoice_item_id: 51, product_id: 3,
-      inventory_batch_id: 19, receipt_item_id: 11, quantity: 30, taxable_quantity: 0,
+      inventory_batch_id: 19, receipt_item_id: 11, quantity: 30,
+      taxable_quantity: missingTaxSnapshot ? null : 0,
       created_at: new Date('2026-10-01T00:00:00Z'), receipt_item: item,
       inventory_batch: batch,
     });
@@ -446,6 +470,10 @@ describe('InventoryService đồng bộ thuế phiếu nhập đã bán và tr�
     jest.spyOn(service as any, 'logReceiptItemChanges').mockResolvedValue(undefined);
     jest.spyOn(service as any, 'recalculateAverageVatInputCost').mockResolvedValue(0);
 
+    // Mô phỏng đúng thao tác người dùng: lưu GBKT khi SL Thuế còn 0,
+    // sau đó mới phân loại thuế và backfill các lần bán cũ.
+    await service.updateReceiptItem(11, { tax_selling_price: 200 }, 42);
+    expect(item.tax_selling_price).toBe(200);
     await service.updateReceiptItem(11, { taxable_quantity: 100 }, 42);
 
     expect(allocation.taxable_quantity).toBe(30);
@@ -455,7 +483,7 @@ describe('InventoryService đồng bộ thuế phiếu nhập đã bán và tr�
     expect(product.taxable_quantity_stock).toBe(80);
     expect(salesItem.taxable_quantity).toBe(30);
     expect(salesItem.tax_selling_price).toBe('200');
-    expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
+    expect(runner.commitTransaction).toHaveBeenCalledTimes(2);
   });
 });
 

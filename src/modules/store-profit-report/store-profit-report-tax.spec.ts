@@ -2,6 +2,7 @@ import { StoreProfitReportService } from './store-profit-report.service';
 import { SalesInvoiceItemStockAllocation } from '../../entities/sales-invoice-item-stock-allocations.entity';
 import { ProductCostingMethod } from '../../entities/products.entity';
 import { PromotionRewardReservation } from '../../entities/promotion-reward-reservation.entity';
+import { InventoryReceiptItem } from '../../entities/inventory-receipt-items.entity';
 
 describe('period tax report after customer returns', () => {
   it('cộng dồn lượng trả theo lô trước khi làm tròn giá vốn và giá vốn thuế', () => {
@@ -99,9 +100,25 @@ describe('period tax report after customer returns', () => {
         batchId: 99, sourceBatchId: 8, quantity: returnedBase, taxableQuantity: Math.min(returnedBase, 50),
       }],
     }] : []) };
+    const receiptQueryBuilder = {
+      innerJoin: jest.fn().mockReturnThis(),
+      select: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      getRawMany: jest.fn().mockResolvedValue([{ product_id: 10 }]),
+    };
+    const receiptItemRepo = {
+      createQueryBuilder: jest.fn().mockReturnValue(receiptQueryBuilder),
+    };
     const write = jest.fn();
     const findInvoices = jest.fn().mockResolvedValue([{ id: 7, code: 'TEST', sale_date: new Date('2026-10-01'), discount_amount: 0, items: [item] }]);
-    const manager = { save: write, update: write, getRepository: jest.fn((entity) => entity === SalesInvoiceItemStockAllocation ? allocationRepo : returnRepo) };
+    const manager = {
+      save: write,
+      update: write,
+      getRepository: jest.fn((entity) => entity === SalesInvoiceItemStockAllocation
+        ? allocationRepo
+        : entity === InventoryReceiptItem ? receiptItemRepo : returnRepo),
+    };
     Object.assign(service, {
       logger: { log: jest.fn(), error: jest.fn() },
       salesInvoiceRepository: { manager, find: findInvoices },
@@ -114,8 +131,19 @@ describe('period tax report after customer returns', () => {
       getFarmGiftCostsBasic: jest.fn().mockResolvedValue([]),
       getSeasonDeliveryStats: jest.fn().mockResolvedValue({ total_delivery_cost: 0 }),
     });
-    const report = await service.getPeriodProfitReport(new Date('2026-10-01'), new Date('2026-10-31'));
+    const report = await service.getPeriodProfitReport(
+      new Date('2026-10-01'),
+      new Date('2026-10-31'),
+      expectedTaxBase > 0 ? 'yes' : 'all',
+      '2026-01-01',
+    );
     expect(report.summary.taxable_revenue).toBe(revenue);
+    expect(receiptQueryBuilder.where).toHaveBeenCalledWith(
+      'receipt.bill_date >= :filterDate',
+      { filterDate: '2026-01-01' },
+    );
+    expect(receiptQueryBuilder.andWhere).toHaveBeenCalledWith('item.taxable_quantity > 0');
+    expect(report.invoices[0]?.items).toHaveLength(1);
     expect(report.invoices[0]?.items[0]).toMatchObject({
       quantity: 100 - returnedBase, taxable_quantity: expectedTaxBase,
       tax_selling_price: expectedTaxBase > 0 ? (receiptPrice > 0 && hasAllocations ? receiptPrice / 50 : productPrice) : 0, taxable_total_amount: revenue,
